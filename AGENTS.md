@@ -2,7 +2,22 @@
 
 居酒屋: a zero-dependency Node TUI that scans the repos in your code
 directory (asked on first visit, default `~/code`) and presents them as the
-menu at a small Tokyo bar.
+menu at a small Tokyo bar. Public repo; the marketing site is the private
+`~/code/izakaya-site`.
+
+## Before you start
+
+`git fetch && git status -sb`. If behind and clean, `git pull --ff-only`; if
+diverged or dirty, ask the user. Work often happens on feature branches.
+
+## Commands
+
+```sh
+node bin/izakaya.js [ROOT]          # run the bar (or `npm link` -> izakaya)
+node bin/izakaya.js --report        # headless; also --closing-time, --standup, --pull
+npm test                            # node --test over test/
+./scripts/demo.sh && vhs docs/demo.tape   # re-record the demo
+```
 
 ## Rules of engagement
 
