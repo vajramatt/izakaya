@@ -35,7 +35,8 @@ function commit() {
     try {
       // against HEAD, so staged-but-uncommitted work still reads as dirty
       // (DIFF_SAFE spelled out — `--version` runs before that const exists)
-      const quiet = ["-C", here, "diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD"];
+      const quiet = ["-C", here, "diff", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=dirty", "--quiet", "HEAD"];
       execFileSync("git", hardenedGitArgs(quiet), { stdio: "ignore" });
     } catch {
       return `${sha}-dirty`;
@@ -696,17 +697,27 @@ function saveMenu() {
 // pack) are pinned per plate by repoPins below. `--no-optional-locks` keeps
 // status from rewriting .git/index. (An empty diff.external doesn't disarm
 // it — git tries to run "" — so diffs carry --no-ext-diff instead.)
+// Signature checks are off too: a plate's `log.showSignature` (or, at market,
+// `merge.verifySignatures`) would otherwise hand every signed commit to a
+// verifier program — and the bar never shows signatures anyway.
 function hardenedGitArgs(args, pins = []) {
   return [
     "--no-optional-locks",
     "-c", "core.fsmonitor=false",
     "-c", `core.hooksPath=${os.devNull}`,
     "-c", "core.pager=cat",
+    "-c", "log.showSignature=false",
+    "-c", "merge.verifySignatures=false",
     ...pins,
     ...args,
   ];
 }
-const DIFF_SAFE = ["--no-ext-diff", "--no-textconv"];
+// A submodule is another repo with its own .git/config, out of repoPins'
+// reach — and status/diff would run git inside it to ask whether it's dirty.
+// `dirty` still reports a submodule whose checked-out commit moved (read in
+// process, from its HEAD) but never asks the submodule's own working tree.
+const SUBMODULES_SHUT = "--ignore-submodules=dirty";
+const DIFF_SAFE = ["--no-ext-diff", "--no-textconv", SUBMODULES_SHUT];
 
 // The config keys that name a program to run. Asked once per plate with
 // their scopes; whatever the plate's own config (local, worktree — includes
@@ -714,7 +725,8 @@ const DIFF_SAFE = ["--no-ext-diff", "--no-textconv"];
 // user's own values from every other scope (system, global, command).
 const GIT_EXEC_KEYS =
   "^(filter\\..*\\.(clean|smudge|process|required)|credential\\..*helper" +
-  "|core\\.(askpass|gitproxy|sshcommand)|remote\\..*\\.uploadpack)$";
+  "|core\\.(askpass|gitproxy|sshcommand|alternaterefscommand)|remote\\..*\\.uploadpack" +
+  "|gpg\\.(.*\\.)?program|gpg\\.ssh\\.defaultkeycommand)$";
 
 // `git config --show-scope -z --get-regexp` output → { pins, trusted }.
 // `-c key=` first resets a list-valued key (credential.helper) and blanks a
@@ -927,7 +939,7 @@ async function scanRepo(dirent, base = ROOT, depth = 0) {
   if (repo.isGit) {
     const [branch, status, log, remote, ab, originHead] = await Promise.all([
       git(dir, "rev-parse", "--abbrev-ref", "HEAD"),
-      git(dir, "status", "--porcelain"),
+      git(dir, "status", "--porcelain", SUBMODULES_SHUT),
       git(dir, "log", "-1", "--format=%s%x00%an%x00%ct"),
       git(dir, "remote", "get-url", "origin"),
       git(dir, "rev-list", "--left-right", "--count", "@{u}...HEAD"),
@@ -1394,7 +1406,7 @@ async function marketRun(dir, name, live = false) {
 
   const [ab, status] = await Promise.all([
     git(dir, "rev-list", "--left-right", "--count", "@{u}...HEAD"),
-    git(dir, "status", "--porcelain", "--untracked-files=no"),
+    git(dir, "status", "--porcelain", "--untracked-files=no", SUBMODULES_SHUT),
   ]);
   const [behind = 0, ahead = 0] = (ab || "").split(/\s+/).map((n) => parseInt(n, 10) || 0);
   const dirty = status ? status.split("\n").filter(Boolean).length : 0;
@@ -4431,6 +4443,6 @@ export {
   agentDefinitions, codexSessionMeta, aiTally, codexModelLabel, parseWorktrees,
   offBranch, lastSeen, standupSince,
   marketGate, marketMove, helpColumns,
-  hardenedGitArgs, gitPins, DIFF_SAFE, macBundleLike, readPlainFile, writePrivate,
+  hardenedGitArgs, gitPins, GIT_EXEC_KEYS, DIFF_SAFE, SUBMODULES_SHUT, macBundleLike, readPlainFile, writePrivate,
   THEMES, T, LANGS, G,
 };

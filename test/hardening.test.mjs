@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import {
-  hardenedGitArgs, gitPins, DIFF_SAFE, editorArg, shq,
+  hardenedGitArgs, gitPins, GIT_EXEC_KEYS, DIFF_SAFE, SUBMODULES_SHUT, editorArg, shq,
   macBundleLike, scrubText, readPlainFile, writePrivate,
 } from "../bin/izakaya.js";
 
@@ -25,10 +25,28 @@ test("hardenedGitArgs: fixed pins lead, the ask follows", () => {
   const pairs = a.filter((_, i) => a[i - 1] === "-c");
   assert.ok(pairs.includes("core.fsmonitor=false"));
   assert.ok(pairs.includes(`core.hooksPath=${os.devNull}`));
+  // no signature verifier ever gets a signed commit handed to it
+  assert.ok(pairs.includes("log.showSignature=false"));
+  assert.ok(pairs.includes("merge.verifySignatures=false"));
   // per-plate pins sit between the fixed ones and the subcommand
   const b = hardenedGitArgs(["diff"], ["-c", "filter.x.clean="]);
   assert.deepEqual(b.slice(-3), ["-c", "filter.x.clean=", "diff"]);
-  assert.deepEqual(DIFF_SAFE, ["--no-ext-diff", "--no-textconv"]);
+  assert.deepEqual(DIFF_SAFE, ["--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"]);
+  assert.equal(SUBMODULES_SHUT, "--ignore-submodules=dirty");
+});
+
+test("GIT_EXEC_KEYS: every key that names a program is asked about", () => {
+  const re = new RegExp(GIT_EXEC_KEYS);
+  // git hands --get-regexp the canonical (lowercased) section and key names
+  for (const key of [
+    "filter.lfs.process", "filter.evil.clean", "filter.evil.smudge", "credential.helper",
+    "credential.https://example.com.helper", "core.askpass", "core.gitproxy",
+    "core.sshcommand", "core.alternaterefscommand", "remote.origin.uploadpack",
+    "gpg.program", "gpg.openpgp.program", "gpg.x509.program", "gpg.ssh.program",
+    "gpg.ssh.defaultkeycommand",
+  ]) assert.ok(re.test(key), key);
+  for (const key of ["core.editor.x", "user.name", "gpg.format", "remote.origin.url"])
+    assert.ok(!re.test(key), key);
 });
 
 test("gitPins: local filter drivers are blanked, the user's own survive", () => {

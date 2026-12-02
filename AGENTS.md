@@ -115,11 +115,17 @@ npm test                            # node --test over test/
   rendering must go through those helpers or alignment breaks.
 - **A repo's config is untrusted too.** Every git call — scan, peek, market —
   goes out through `hardenedGitArgs`: `--no-optional-locks`, fsmonitor off,
-  hooks to the null device, plus `repoPins`, which resets any program-naming
-  key (filter drivers, credential helpers, askpass, gitProxy, sshCommand,
-  uploadpack) the plate's own local/worktree config sets back to the user's
-  values. Diffs carry `DIFF_SAFE` (`--no-ext-diff --no-textconv`). Files read
-  out of a plate go through `readPlainFile` (no symlinks, no FIFOs, capped).
+  hooks to the null device, signature checks off (`log.showSignature`,
+  `merge.verifySignatures`), plus `repoPins`, which resets any program-naming
+  key (`GIT_EXEC_KEYS`: filter drivers, credential helpers, askpass, gitProxy,
+  sshCommand, alternateRefsCommand, uploadpack, the gpg verifier programs)
+  the plate's own local/worktree config sets back to the user's values.
+  Status and diffs never step into submodules (`SUBMODULES_SHUT`,
+  `--ignore-submodules=dirty` — a submodule's own config is out of
+  `repoPins`' reach); diffs carry `DIFF_SAFE` (`--no-ext-diff
+  --no-textconv` plus that). A new key that names a program goes into
+  `GIT_EXEC_KEYS` with a test. Files read out of a plate go through
+  `readPlainFile` (no symlinks, no FIFOs, capped).
 - **A repo's words are untrusted.** Anything read out of a scanned repo —
   commit subjects, authors, README lines, folder names, worktree paths,
   branch names — goes through `scrubText` (C0, DEL, and C1) at scan time,
