@@ -2220,6 +2220,86 @@ function offBranch(r) {
   return home.includes(r.branch) ? null : r.branch;
 }
 
+// Twelve weeks of pours as a gradient sparkline — the kitchen draws it, and
+// so does the wide menu. A quiet week is a faint floor, never a gap. `top`
+// caps the tallest block — stacked menu rows keep a sliver of air between
+// them, or one plate's busy week fuses with the next plate's into a column.
+const SPARK = "▁▂▃▄▅▆▇█";
+function sparkline(weeks, top = SPARK.length) {
+  const peak = Math.max(...weeks, 1);
+  const hi = Math.max(1, Math.min(SPARK.length, top)) - 1;
+  let spark = "";
+  for (let i = 0; i < weeks.length; i++)
+    spark += weeks[i] === 0
+      ? fg(T.fgFaint) + "▁"
+      : gradColor((i / weeks.length) * 0.9) +
+        SPARK[Math.min(hi, Math.max(1, Math.ceil((weeks[i] / peak) * hi)))];
+  return spark;
+}
+
+// How wide the menu stands. A narrow window keeps the compact strip (a third
+// of the room, 26–38 columns); a wide one gives the menu half the room — up
+// to 84 columns, always leaving the board 70 — and the rows grow columns.
+// Past 84 the extra width would only be air between a name and its counts.
+const WIDE_LIST = 60;
+function listWidth(W) {
+  const compact = Math.max(26, Math.min(38, Math.floor(W * 0.34)));
+  const wide = Math.min(84, Math.floor(W * 0.5), W - 70);
+  return wide >= WIDE_LIST ? wide : compact;
+}
+
+// The wide menu's columns, right of the name: who's at the plate, the open
+// tab, pours to send, pours waiting, twelve weeks of pours, the last touch.
+// Counts, not just marks — ⇡2 and ⇡30 are different mornings. Behind gets
+// its own column (and bold) so it never hides beside the cyan ahead.
+const COL = { lead: 3, tab: 4, ahead: 4, behind: 4, spark: 12, age: 4 };
+const COLS = ["lead", "tab", "ahead", "behind", "spark", "age"];
+const COLS_W = COLS.reduce((n, k) => n + COL[k], 0) + COLS.length - 1; // gutters
+
+function padL(s, w) { return " ".repeat(Math.max(0, w - visW(s))) + s; }
+
+// The wide menu's age is a bare unit — 15d, 3mo, now — the column says "ago".
+const shortAge = (unix) => relTime(unix).replace(/ ago$/, "").replace("just now", "now");
+
+// One faint line over the wide menu naming its columns.
+function listHeader(W) {
+  const base = bg(T.bgPanel);
+  const label = {
+    lead: "", tab: "tab", ahead: G.ahead, behind: G.behind, spark: "12 weeks", age: "age",
+  };
+  const cols = COLS.map((k) => padL(fg(T.fgFaint) + label[k], COL[k]) + base).join(" ");
+  const left = `${base}   ${fg(T.fgFaint)}plate`;
+  return base + left + " ".repeat(Math.max(1, W - visW(left) - COLS_W - 1)) + cols + " " + RESET;
+}
+
+function wideCols(repo, base, stale) {
+  const live = agentLive(repo);
+  const lead = live
+    ? fg(T.magenta) + G.agent
+    : repo.fresh ? fg(T.teal) + "+" + Math.min(repo.fresh, 99) : "";
+  let tab = "";
+  if (repo.isGit)
+    tab = repo.dirty > 0
+      ? fg(T.yellow) + G.dot + repo.dirty
+      : stale ? fg(T.fgFaint) + G.moon : fg(T.green) + G.ok;
+  let ahead = "", behind = "";
+  if (marketing.has(repo.dir)) {
+    behind = fg(T.blue) + [...G.spin][Math.floor(Date.now() / 100) % [...G.spin].length];
+  } else if (repo.isGit) {
+    // cyan: this branch is ahead; orange: clean here, another branch isn't
+    ahead = repo.ahead > 0
+      ? fg(T.cyan) + G.ahead + repo.ahead
+      : repo.unpushed > 0 ? fg(T.orange) + G.ahead + repo.unpushed : "";
+    behind = repo.behind > 0 ? fg(T.blue) + BOLD + G.behind + repo.behind + RESET : "";
+  }
+  const spark = repo.isGit && repo.cooked ? sparkline(repo.weeks, 6) : "";
+  const seen = lastSeen(repo);
+  const warm = repo.isGit && repo.touchedUnix > repo.lastUnix;
+  const age = seen ? (warm ? fg(T.yellow) : fg(T.fgDim)) + shortAge(seen) : "";
+  const cell = { lead, tab, ahead, behind, spark, age };
+  return COLS.map((k) => padL(cell[k], COL[k]) + base).join(" ");
+}
+
 function listRow(repo, selected, W) {
   const flat = !!state.filter;
   const base = selected ? bg(T.bgHi) : bg(T.bgPanel);
@@ -2289,6 +2369,12 @@ function listRow(repo, selected, W) {
       ? `${fg(T.blue)}${repo.expanded ? "⌄" : "›"} `
       : "  ";
   let left = `${accent}${base} ${indent}${limb}${disclosure}${icon} ${nameC}${base}${repo.name}${RESET}${base}${parent}${branchTag}`;
+  if (W >= WIDE_LIST) {
+    const cols = wideCols(repo, base, stale);
+    left = truncW(left, W - COLS_W - 2) + base;
+    const room = W - visW(left) - COLS_W - 1;
+    return base + left + " ".repeat(Math.max(1, room)) + cols + " " + RESET;
+  }
   left = truncW(left, W - rightW - 2) + base;
   const gap = W - visW(left) - rightW - 1;
   return base + left + " ".repeat(Math.max(1, gap)) + right + " " + RESET;
@@ -2493,14 +2579,7 @@ function detailLines(repo, W, focusIdx = -1) {
       // sparkline that reads as "the kitchen sleeps"
       pad(`  ${fg(T.fgDim)}${ITAL}the kitchen is warming — history on its way…`);
     } else {
-      const SPARK = "▁▂▃▄▅▆▇█";
-      const peak = Math.max(...repo.weeks, 1);
-      let spark = "";
-      for (let i = 0; i < repo.weeks.length; i++)
-        spark += repo.weeks[i] === 0
-          ? fg(T.fgFaint) + "▁"
-          : gradColor((i / repo.weeks.length) * 0.9) +
-            SPARK[Math.min(7, Math.max(1, Math.ceil((repo.weeks[i] / peak) * 7)))];
+      const spark = sparkline(repo.weeks);
       pad(
         `  ${fg(T.fgDim)}${G.pulse} pours   ${spark}${RESET}${bg(T.bg)}  ${fg(T.fgDim)}12 weeks` +
           (repo.weeks.every((w) => w === 0) ? " — the kitchen sleeps" : "") +
@@ -3250,15 +3329,18 @@ function render() {
     paint(marketFrame(W, H));
     return;
   }
-  const listW = Math.max(26, Math.min(38, Math.floor(W * 0.34)));
+  const listW = listWidth(W);
   const bodyH = H - 4; // header, rule, rule, footer
+  // the wide menu spends its first line naming the columns
+  const wideList = listW >= WIDE_LIST;
+  const listH = wideList ? bodyH - 1 : bodyH;
 
   // keep selection visible, and don't leave empty stools at the bottom
   // when the menu shrinks or the window grows under a scrolled list
   const vis = visible();
-  state.scroll = Math.max(0, Math.min(state.scroll, vis.length - bodyH));
+  state.scroll = Math.max(0, Math.min(state.scroll, vis.length - listH));
   if (state.sel < state.scroll) state.scroll = state.sel;
-  if (state.sel >= state.scroll + bodyH) state.scroll = state.sel - bodyH + 1;
+  if (state.sel >= state.scroll + listH) state.scroll = state.sel - listH + 1;
 
   const lines = [];
   lines.push(headerLine(W));
@@ -3300,11 +3382,13 @@ function render() {
   const detail = detailAll.slice(peeking ? state.peek.scroll : state.detailScroll);
 
   for (let i = 0; i < bodyH; i++) {
-    const idx = state.scroll + i;
+    const idx = state.scroll + i - (wideList ? 1 : 0);
     const left =
-      idx < vis.length
-        ? listRow(vis[idx], idx === state.sel, listW)
-        : bg(T.bgPanel) + " ".repeat(listW) + RESET;
+      wideList && i === 0
+        ? listHeader(listW)
+        : idx < vis.length
+          ? listRow(vis[idx], idx === state.sel, listW)
+          : bg(T.bgPanel) + " ".repeat(listW) + RESET;
     const rawRight = detail[i] ?? "";
     const rightW = W - listW - 1;
     const truncated = truncW(rawRight, rightW);
@@ -4442,7 +4526,7 @@ export {
   applyTheme, gradColor, langMeta, closingFacts,
   agentDefinitions, codexSessionMeta, aiTally, codexModelLabel, parseWorktrees,
   offBranch, lastSeen, standupSince,
-  marketGate, marketMove, helpColumns,
+  marketGate, marketMove, helpColumns, listWidth, sparkline, shortAge,
   hardenedGitArgs, gitPins, GIT_EXEC_KEYS, DIFF_SAFE, SUBMODULES_SHUT, macBundleLike, readPlainFile, writePrivate,
   THEMES, T, LANGS, G,
 };
