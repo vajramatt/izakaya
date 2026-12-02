@@ -25,7 +25,7 @@ const VERSION = "0.10.0";
 function commit() {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
-    const sha = execFileSync("git", ["-C", here, "rev-parse", "--short", "HEAD"], {
+    const sha = execFileSync("git", hardenedGitArgs(["-C", here, "rev-parse", "--short", "HEAD"]), {
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 2000,
     })
@@ -34,7 +34,10 @@ function commit() {
     if (!sha) return null;
     try {
       // against HEAD, so staged-but-uncommitted work still reads as dirty
-      execFileSync("git", ["-C", here, "diff", "--quiet", "HEAD"], { stdio: "ignore" });
+      // (DIFF_SAFE spelled out — `--version` runs before that const exists)
+      const quiet = ["-C", here, "diff", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=dirty", "--quiet", "HEAD"];
+      execFileSync("git", hardenedGitArgs(quiet), { stdio: "ignore" });
     } catch {
       return `${sha}-dirty`;
     }
@@ -284,6 +287,15 @@ const CACHE_DIR = path.join(
 // "gold coins to a cat" three nights in a row. The cursor lives in the cache.
 const SAYING_DECK = path.join(CACHE_DIR, "sayings.json");
 
+// The housekeeping files say where you work and what you've been pouring —
+// they're yours alone: 0600 files in 0700 dirs (an existing file is
+// tightened too; mkdir's mode only lands on dirs it creates).
+function writePrivate(file, data) {
+  fsSync.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fsSync.writeFileSync(file, data, { mode: 0o600 });
+  fsSync.chmodSync(file, 0o600);
+}
+
 function pickSaying() {
   let deck = null;
   try {
@@ -305,8 +317,7 @@ function pickSaying() {
   }
   const idx = deck.order[deck.next++];
   try {
-    fsSync.mkdirSync(path.dirname(SAYING_DECK), { recursive: true });
-    fsSync.writeFileSync(SAYING_DECK, JSON.stringify(deck));
+    writePrivate(SAYING_DECK, JSON.stringify(deck));
   } catch {}
   return SAYINGS[idx];
 }
@@ -467,8 +478,7 @@ function loadConfig() {
 function saveConfig(patch) {
   try {
     const cfg = { ...loadConfig(), ...patch };
-    fsSync.mkdirSync(path.dirname(CONFIG_FILE), { recursive: true });
-    fsSync.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n");
+    writePrivate(CONFIG_FILE, JSON.stringify(cfg, null, 2) + "\n");
   } catch {}
 }
 
@@ -646,8 +656,9 @@ const SEAT_FILE = path.join(CACHE_DIR, "seat");
 // heal it, so a mismatched cache is simply thrown out and rebuilt. Bump this
 // whenever a field is added to (or changed on) the repo object. (9: plates
 // are scrubbed of control characters at scan time — older caches weren't.
-// 10: `fetchedUnix`, when the plate last heard from its remote.)
-const MENU_V = 10;
+// 10: `fetchedUnix`, when the plate last heard from its remote. 11: branch
+// and default branch are scrubbed too.)
+const MENU_V = 11;
 
 function loadMenu() {
   if (DEMO) return null;
@@ -672,14 +683,102 @@ function saveMenu() {
     all.menus[ROOT] = state.repos.map(({ fresh, gh, children, expanded, ...r }) => ({
       ...r, children: null, expanded: false,
     }));
-    fsSync.mkdirSync(path.dirname(MENU_CACHE), { recursive: true });
-    fsSync.writeFileSync(MENU_CACHE, JSON.stringify(all));
+    writePrivate(MENU_CACHE, JSON.stringify(all));
   } catch {}
+}
+
+// A plate's own .git/config is someone else's code. A repo that arrives as a
+// zip, a tarball, or a synced folder brings its config with it, and plain
+// read-only asks will run what it names: `status` fires core.fsmonitor, the
+// hooks dir, and any clean filter its .gitattributes points at; `diff` fires
+// diff.external and textconv drivers. So every git call goes out hardened:
+// the fixed keys are pinned off up front, and the keys a repo gets to name
+// for itself (filter drivers, credential helpers, askpass, proxies, upload-
+// pack) are pinned per plate by repoPins below. `--no-optional-locks` keeps
+// status from rewriting .git/index. (An empty diff.external doesn't disarm
+// it — git tries to run "" — so diffs carry --no-ext-diff instead.)
+// Signature checks are off too: a plate's `log.showSignature` (or, at market,
+// `merge.verifySignatures`) would otherwise hand every signed commit to a
+// verifier program — and the bar never shows signatures anyway.
+function hardenedGitArgs(args, pins = []) {
+  return [
+    "--no-optional-locks",
+    "-c", "core.fsmonitor=false",
+    "-c", `core.hooksPath=${os.devNull}`,
+    "-c", "core.pager=cat",
+    "-c", "log.showSignature=false",
+    "-c", "merge.verifySignatures=false",
+    ...pins,
+    ...args,
+  ];
+}
+// A submodule is another repo with its own .git/config, out of repoPins'
+// reach — and status/diff would run git inside it to ask whether it's dirty.
+// `dirty` still reports a submodule whose checked-out commit moved (read in
+// process, from its HEAD) but never asks the submodule's own working tree.
+const SUBMODULES_SHUT = "--ignore-submodules=dirty";
+const DIFF_SAFE = ["--no-ext-diff", "--no-textconv", SUBMODULES_SHUT];
+
+// The config keys that name a program to run. Asked once per plate with
+// their scopes; whatever the plate's own config (local, worktree — includes
+// it pulls in count as local) says about them is reset and re-pinned to the
+// user's own values from every other scope (system, global, command).
+const GIT_EXEC_KEYS =
+  "^(filter\\..*\\.(clean|smudge|process|required)|credential\\..*helper" +
+  "|core\\.(askpass|gitproxy|sshcommand|alternaterefscommand)|remote\\..*\\.uploadpack" +
+  "|gpg\\.(.*\\.)?program|gpg\\.ssh\\.defaultkeycommand)$";
+
+// `git config --show-scope -z --get-regexp` output → { pins, trusted }.
+// `-c key=` first resets a list-valued key (credential.helper) and blanks a
+// single one; the user's own values then follow in order, so the last word
+// is theirs. A key git's `-c` couldn't carry unambiguously (an `=` in a
+// subsection) can't be pinned at all — null, and the call doesn't go out.
+function gitPins(raw) {
+  const trusted = new Map();
+  const planted = new Set();
+  const parts = (raw || "").split("\0");
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const scope = parts[i];
+    const entry = parts[i + 1];
+    const nl = entry.indexOf("\n");
+    const key = nl < 0 ? entry : entry.slice(0, nl);
+    const value = nl < 0 ? "true" : entry.slice(nl + 1);
+    if (!key) continue;
+    if (scope === "local" || scope === "worktree") planted.add(key);
+    else trusted.set(key, [...(trusted.get(key) || []), value]);
+  }
+  const pins = [];
+  for (const key of planted) {
+    if (key.includes("=")) return null;
+    pins.push("-c", `${key}=`);
+    for (const v of trusted.get(key) || []) pins.push("-c", `${key}=${v}`);
+  }
+  return { pins, trusted };
+}
+
+// Per plate, briefly cached — one scan fans out a dozen git asks at once.
+const PIN_TTL = 30_000;
+const pinCache = new Map();
+function repoPins(cwd) {
+  const hit = pinCache.get(cwd);
+  if (hit && Date.now() - hit.at < PIN_TTL) return hit.p;
+  const p = execFile(
+    "git",
+    hardenedGitArgs(["config", "--show-scope", "--includes", "-z", "--get-regexp", GIT_EXEC_KEYS]),
+    { cwd, timeout: 5000 }
+  ).then(
+    ({ stdout }) => gitPins(stdout),
+    (e) => (e.code === 1 ? gitPins("") : null) // 1 is "no such keys"; anything else fails closed
+  );
+  pinCache.set(cwd, { at: Date.now(), p });
+  return p;
 }
 
 async function git(cwd, ...args) {
   try {
-    const { stdout } = await execFile("git", args, { cwd, timeout: 5000 });
+    const cfg = await repoPins(cwd);
+    if (!cfg) return null;
+    const { stdout } = await execFile("git", hardenedGitArgs(args, cfg.pins), { cwd, timeout: 5000 });
     // trailing only — `status --porcelain` carries a leading status column
     // (e.g. " M file" for an unstaged change) that a full trim() would eat
     return stdout.replace(/\s+$/, "");
@@ -705,6 +804,25 @@ function scrubRemote(url) {
     .replace(/^(?:git\+)?ssh:\/\//, "")
     .replace(/^https?:\/\//, "")
     .replace(/\.git$/, "");
+}
+
+// A plate's README or package.json is the plate's to make — and it can be a
+// symlink to ~/.ssh/id_ed25519, a FIFO, or /dev/zero. Only a plain file is
+// read: O_NOFOLLOW refuses a symlink, O_NONBLOCK keeps a FIFO from hanging
+// the open, fstat (on the handle actually opened, so nothing can be swapped
+// in between) insists on a regular file, and nothing past `cap` is read.
+async function readPlainFile(file, cap = 64 * 1024) {
+  const { O_RDONLY, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fsSync.constants;
+  const fh = await fs.open(file, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const st = await fh.stat();
+    if (!st.isFile()) throw new Error(`not a plain file: ${file}`);
+    const buf = Buffer.alloc(Math.min(cap, st.size));
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    await fh.close();
+  }
 }
 
 async function walkStats(dir, acc, depth = 0) {
@@ -821,14 +939,15 @@ async function scanRepo(dirent, base = ROOT, depth = 0) {
   if (repo.isGit) {
     const [branch, status, log, remote, ab, originHead] = await Promise.all([
       git(dir, "rev-parse", "--abbrev-ref", "HEAD"),
-      git(dir, "status", "--porcelain"),
+      git(dir, "status", "--porcelain", SUBMODULES_SHUT),
       git(dir, "log", "-1", "--format=%s%x00%an%x00%ct"),
       git(dir, "remote", "get-url", "origin"),
       git(dir, "rev-list", "--left-right", "--count", "@{u}...HEAD"),
       git(dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD"),
     ]);
-    repo.branch = branch || "—";
-    if (originHead) repo.defaultBranch = originHead.replace(/^origin\//, "");
+    // ref names can't carry C0 controls, but UTF-8 C1 (U+0080–U+009F) passes
+    repo.branch = scrubText(branch) || "—";
+    if (originHead) repo.defaultBranch = scrubText(originHead.replace(/^origin\//, ""));
     repo.dirty = status ? status.split("\n").filter(Boolean).length : 0;
     // keep the porcelain itself — the open tab lists what's still unsettled.
     // XY: index status, worktree status, then a space, then the path. Capped
@@ -882,7 +1001,7 @@ async function scanRepo(dirent, base = ROOT, depth = 0) {
     .map(([name, bytes]) => ({ name, pct: (bytes / total) * 100 }));
 
   try {
-    const pkg = JSON.parse(await fs.readFile(path.join(dir, "package.json"), "utf8"));
+    const pkg = JSON.parse(await readPlainFile(path.join(dir, "package.json")));
     const deps = { ...pkg.dependencies, ...pkg.devDependencies };
     for (const chip of STACK_CHIPS) if (deps[chip.dep]) repo.chips.push(chip);
     if (typeof pkg.version === "string") repo.version = scrubText(pkg.version).slice(0, 32);
@@ -908,7 +1027,7 @@ async function scanRepo(dirent, base = ROOT, depth = 0) {
 
   for (const rm of ["README.md", "readme.md", "README"]) {
     try {
-      const head = (await fs.readFile(path.join(dir, rm), "utf8")).split("\n");
+      const head = (await readPlainFile(path.join(dir, rm))).split("\n");
       // first line of actual prose — skip headings, HTML, badges, images,
       // blockquotes, tables, rules, and frontmatter fences
       const line =
@@ -1210,20 +1329,34 @@ async function marketBusy(dir) {
   return null;
 }
 
+// "Unless the user configured their own ssh command" means *the user's* —
+// system, global, or command scope. A plate's own core.sshCommand is the
+// plate's code, so it's never consulted: the env var outranks every config
+// scope, and it's always set here to the user's command or to BatchMode.
 async function marketEnv(dir) {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" };
-  if (!env.GIT_SSH_COMMAND && !env.GIT_SSH && !(await git(dir, "config", "core.sshCommand")))
-    env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+  if (!env.GIT_SSH_COMMAND && !env.GIT_SSH) {
+    const own = (await repoPins(dir))?.trusted.get("core.sshcommand")?.at(-1);
+    env.GIT_SSH_COMMAND = own || "ssh -o BatchMode=yes";
+  }
   return env;
 }
 
 // The two commands that write. Detached means no controlling terminal, so
 // nothing downstream (ssh, a credential helper) can open /dev/tty and ask.
+// Same hardening as every other git call (hooks off among it), plus no
+// submodules and no ext:: transport — a plate can't turn its remote into a
+// shell command by re-allowing it.
 async function gitMarket(cwd, env, args) {
   try {
+    const cfg = await repoPins(cwd);
+    if (!cfg) return { ok: false, raw: "", timedOut: false, err: "its git config couldn't be read" };
     await execFile(
       "git",
-      ["-c", `core.hooksPath=${os.devNull}`, "-c", "submodule.recurse=false", ...args],
+      hardenedGitArgs(
+        ["-c", "submodule.recurse=false", "-c", "protocol.ext.allow=never", ...args],
+        cfg.pins
+      ),
       { cwd, env, timeout: MARKET_TIMEOUT, detached: true }
     );
     return { ok: true };
@@ -1273,7 +1406,7 @@ async function marketRun(dir, name, live = false) {
 
   const [ab, status] = await Promise.all([
     git(dir, "rev-list", "--left-right", "--count", "@{u}...HEAD"),
-    git(dir, "status", "--porcelain", "--untracked-files=no"),
+    git(dir, "status", "--porcelain", "--untracked-files=no", SUBMODULES_SHUT),
   ]);
   const [behind = 0, ahead = 0] = (ab || "").split(/\s+/).map((n) => parseInt(n, 10) || 0);
   const dirty = status ? status.split("\n").filter(Boolean).length : 0;
@@ -2087,6 +2220,86 @@ function offBranch(r) {
   return home.includes(r.branch) ? null : r.branch;
 }
 
+// Twelve weeks of pours as a gradient sparkline — the kitchen draws it, and
+// so does the wide menu. A quiet week is a faint floor, never a gap. `top`
+// caps the tallest block — stacked menu rows keep a sliver of air between
+// them, or one plate's busy week fuses with the next plate's into a column.
+const SPARK = "▁▂▃▄▅▆▇█";
+function sparkline(weeks, top = SPARK.length) {
+  const peak = Math.max(...weeks, 1);
+  const hi = Math.max(1, Math.min(SPARK.length, top)) - 1;
+  let spark = "";
+  for (let i = 0; i < weeks.length; i++)
+    spark += weeks[i] === 0
+      ? fg(T.fgFaint) + "▁"
+      : gradColor((i / weeks.length) * 0.9) +
+        SPARK[Math.min(hi, Math.max(1, Math.ceil((weeks[i] / peak) * hi)))];
+  return spark;
+}
+
+// How wide the menu stands. A narrow window keeps the compact strip (a third
+// of the room, 26–38 columns); a wide one gives the menu half the room — up
+// to 84 columns, always leaving the board 70 — and the rows grow columns.
+// Past 84 the extra width would only be air between a name and its counts.
+const WIDE_LIST = 60;
+function listWidth(W) {
+  const compact = Math.max(26, Math.min(38, Math.floor(W * 0.34)));
+  const wide = Math.min(84, Math.floor(W * 0.5), W - 70);
+  return wide >= WIDE_LIST ? wide : compact;
+}
+
+// The wide menu's columns, right of the name: who's at the plate, the open
+// tab, pours to send, pours waiting, twelve weeks of pours, the last touch.
+// Counts, not just marks — ⇡2 and ⇡30 are different mornings. Behind gets
+// its own column (and bold) so it never hides beside the cyan ahead.
+const COL = { lead: 3, tab: 4, ahead: 4, behind: 4, spark: 12, age: 4 };
+const COLS = ["lead", "tab", "ahead", "behind", "spark", "age"];
+const COLS_W = COLS.reduce((n, k) => n + COL[k], 0) + COLS.length - 1; // gutters
+
+function padL(s, w) { return " ".repeat(Math.max(0, w - visW(s))) + s; }
+
+// The wide menu's age is a bare unit — 15d, 3mo, now — the column says "ago".
+const shortAge = (unix) => relTime(unix).replace(/ ago$/, "").replace("just now", "now");
+
+// One faint line over the wide menu naming its columns.
+function listHeader(W) {
+  const base = bg(T.bgPanel);
+  const label = {
+    lead: "", tab: "tab", ahead: G.ahead, behind: G.behind, spark: "12 weeks", age: "age",
+  };
+  const cols = COLS.map((k) => padL(fg(T.fgFaint) + label[k], COL[k]) + base).join(" ");
+  const left = `${base}   ${fg(T.fgFaint)}plate`;
+  return base + left + " ".repeat(Math.max(1, W - visW(left) - COLS_W - 1)) + cols + " " + RESET;
+}
+
+function wideCols(repo, base, stale) {
+  const live = agentLive(repo);
+  const lead = live
+    ? fg(T.magenta) + G.agent
+    : repo.fresh ? fg(T.teal) + "+" + Math.min(repo.fresh, 99) : "";
+  let tab = "";
+  if (repo.isGit)
+    tab = repo.dirty > 0
+      ? fg(T.yellow) + G.dot + repo.dirty
+      : stale ? fg(T.fgFaint) + G.moon : fg(T.green) + G.ok;
+  let ahead = "", behind = "";
+  if (marketing.has(repo.dir)) {
+    behind = fg(T.blue) + [...G.spin][Math.floor(Date.now() / 100) % [...G.spin].length];
+  } else if (repo.isGit) {
+    // cyan: this branch is ahead; orange: clean here, another branch isn't
+    ahead = repo.ahead > 0
+      ? fg(T.cyan) + G.ahead + repo.ahead
+      : repo.unpushed > 0 ? fg(T.orange) + G.ahead + repo.unpushed : "";
+    behind = repo.behind > 0 ? fg(T.blue) + BOLD + G.behind + repo.behind + RESET : "";
+  }
+  const spark = repo.isGit && repo.cooked ? sparkline(repo.weeks, 6) : "";
+  const seen = lastSeen(repo);
+  const warm = repo.isGit && repo.touchedUnix > repo.lastUnix;
+  const age = seen ? (warm ? fg(T.yellow) : fg(T.fgDim)) + shortAge(seen) : "";
+  const cell = { lead, tab, ahead, behind, spark, age };
+  return COLS.map((k) => padL(cell[k], COL[k]) + base).join(" ");
+}
+
 function listRow(repo, selected, W) {
   const flat = !!state.filter;
   const base = selected ? bg(T.bgHi) : bg(T.bgPanel);
@@ -2156,6 +2369,12 @@ function listRow(repo, selected, W) {
       ? `${fg(T.blue)}${repo.expanded ? "⌄" : "›"} `
       : "  ";
   let left = `${accent}${base} ${indent}${limb}${disclosure}${icon} ${nameC}${base}${repo.name}${RESET}${base}${parent}${branchTag}`;
+  if (W >= WIDE_LIST) {
+    const cols = wideCols(repo, base, stale);
+    left = truncW(left, W - COLS_W - 2) + base;
+    const room = W - visW(left) - COLS_W - 1;
+    return base + left + " ".repeat(Math.max(1, room)) + cols + " " + RESET;
+  }
   left = truncW(left, W - rightW - 2) + base;
   const gap = W - visW(left) - rightW - 1;
   return base + left + " ".repeat(Math.max(1, gap)) + right + " " + RESET;
@@ -2336,14 +2555,14 @@ function detailLines(repo, W, focusIdx = -1) {
           pad(
             padW(
               bg(T.bgHi) + fg(T.orange) + "▌ " + fg(m.color) + m.glyph + " " +
-                fg(T.orange) + BOLD + truncW(p, W - 18) + RESET + bg(T.bgHi) +
+                fg(T.orange) + BOLD + truncW(scrubText(p), W - 18) + RESET + bg(T.bgHi) +
                 fg(T.fgDim) + "  " + suffix,
               W
             )
           );
         } else {
           pad(
-            `  ${fg(m.color)}${m.glyph} ${fg(T.fg)}${truncW(p, W - 18)}` +
+            `  ${fg(m.color)}${m.glyph} ${fg(T.fg)}${truncW(scrubText(p), W - 18)}` +
               `${fg(T.fgFaint)}  ${suffix}`
           );
         }
@@ -2360,14 +2579,7 @@ function detailLines(repo, W, focusIdx = -1) {
       // sparkline that reads as "the kitchen sleeps"
       pad(`  ${fg(T.fgDim)}${ITAL}the kitchen is warming — history on its way…`);
     } else {
-      const SPARK = "▁▂▃▄▅▆▇█";
-      const peak = Math.max(...repo.weeks, 1);
-      let spark = "";
-      for (let i = 0; i < repo.weeks.length; i++)
-        spark += repo.weeks[i] === 0
-          ? fg(T.fgFaint) + "▁"
-          : gradColor((i / repo.weeks.length) * 0.9) +
-            SPARK[Math.min(7, Math.max(1, Math.ceil((repo.weeks[i] / peak) * 7)))];
+      const spark = sparkline(repo.weeks);
       pad(
         `  ${fg(T.fgDim)}${G.pulse} pours   ${spark}${RESET}${bg(T.bg)}  ${fg(T.fgDim)}12 weeks` +
           (repo.weeks.every((w) => w === 0) ? " — the kitchen sleeps" : "") +
@@ -2504,7 +2716,7 @@ function peekPane(peek, W) {
     "  " + fg(T.seg0) + "░▒▓" +
     bg(T.seg0) + fg(T.segInk) + ` ${G.file} ` +
     bg(T.seg1) + fg(T.seg0) + G.sep +
-    bg(T.seg1) + fg(T.segFg) + BOLD + ` ${truncW(peek.file, W - 24)} ` + RESET +
+    bg(T.seg1) + fg(T.segFg) + BOLD + ` ${truncW(scrubText(peek.file), W - 24)} ` + RESET +
     bg(T.seg2) + fg(T.seg1) + G.sep +
     bg(T.seg2) + fg(T.segDim) + ` the pour ` +
     RESET + fg(T.seg2) + G.sep + RESET
@@ -2519,9 +2731,10 @@ function peekPane(peek, W) {
     return L;
   }
   for (const raw of peek.lines) {
-    // tabs would slip past the width math; control chars would talk to the
-    // terminal directly — neither gets served
-    const line = raw.replaceAll("\t", "    ").replace(/[\x00-\x1f\x7f]/g, "");
+    // tabs would slip past the width math; control chars — C0, DEL, and the
+    // 8-bit C1 set (a lone U+009B is a CSI) — would talk to the terminal
+    // directly. Neither gets served.
+    const line = scrubText(raw.replaceAll("\t", "    "));
     let c = fg(T.fg);
     if (line.startsWith("+++") || line.startsWith("---")) c = fg(T.fgDim);
     else if (line.startsWith("@@")) c = fg(T.cyan);
@@ -3116,15 +3329,18 @@ function render() {
     paint(marketFrame(W, H));
     return;
   }
-  const listW = Math.max(26, Math.min(38, Math.floor(W * 0.34)));
+  const listW = listWidth(W);
   const bodyH = H - 4; // header, rule, rule, footer
+  // the wide menu spends its first line naming the columns
+  const wideList = listW >= WIDE_LIST;
+  const listH = wideList ? bodyH - 1 : bodyH;
 
   // keep selection visible, and don't leave empty stools at the bottom
   // when the menu shrinks or the window grows under a scrolled list
   const vis = visible();
-  state.scroll = Math.max(0, Math.min(state.scroll, vis.length - bodyH));
+  state.scroll = Math.max(0, Math.min(state.scroll, vis.length - listH));
   if (state.sel < state.scroll) state.scroll = state.sel;
-  if (state.sel >= state.scroll + bodyH) state.scroll = state.sel - bodyH + 1;
+  if (state.sel >= state.scroll + listH) state.scroll = state.sel - listH + 1;
 
   const lines = [];
   lines.push(headerLine(W));
@@ -3166,11 +3382,13 @@ function render() {
   const detail = detailAll.slice(peeking ? state.peek.scroll : state.detailScroll);
 
   for (let i = 0; i < bodyH; i++) {
-    const idx = state.scroll + i;
+    const idx = state.scroll + i - (wideList ? 1 : 0);
     const left =
-      idx < vis.length
-        ? listRow(vis[idx], idx === state.sel, listW)
-        : bg(T.bgPanel) + " ".repeat(listW) + RESET;
+      wideList && i === 0
+        ? listHeader(listW)
+        : idx < vis.length
+          ? listRow(vis[idx], idx === state.sel, listW)
+          : bg(T.bgPanel) + " ".repeat(listW) + RESET;
     const rawRight = detail[i] ?? "";
     const rightW = W - listW - 1;
     const truncated = truncW(rawRight, rightW);
@@ -3467,12 +3685,12 @@ async function openPeek(repo, ch) {
       : [];
     return render();
   }
-  let text = await git(repo.dir, "diff", "HEAD", "--", p);
-  if (!text) text = await git(repo.dir, "diff", "--", p);
-  if (!text) text = await git(repo.dir, "diff", "--cached", "--", p);
+  let text = await git(repo.dir, "diff", ...DIFF_SAFE, "HEAD", "--", p);
+  if (!text) text = await git(repo.dir, "diff", ...DIFF_SAFE, "--", p);
+  if (!text) text = await git(repo.dir, "diff", ...DIFF_SAFE, "--cached", "--", p);
   if (!text) {
     try {
-      const raw = await fs.readFile(path.join(repo.dir, p), "utf8");
+      const raw = await readPlainFile(path.join(repo.dir, p), 256 * 1024);
       text = raw.split("\n").slice(0, 1000).map((l) => "+" + l).join("\n");
     } catch {}
   }
@@ -3857,7 +4075,7 @@ function onKey(buf) {
   if (k === "e") {
     if (focused) {
       const p = changePath(focused);
-      return openAtRepo(sel, "exec ${EDITOR:-vim} " + shq(p), `${G.edit} editing ${p}`);
+      return openAtRepo(sel, "exec ${EDITOR:-vim} " + shq(editorArg(p)), `${G.edit} editing ${p}`);
     }
     openAtRepo(sel, "exec ${EDITOR:-vim} .", `${G.edit} editing ${sel.name}`);
   }
@@ -3872,8 +4090,7 @@ function onKey(buf) {
     // sit down: leave the seat for the iz() wrapper to cd into (see README)
     if (!DEMO)
       try {
-        fsSync.mkdirSync(path.dirname(SEAT_FILE), { recursive: true });
-        fsSync.writeFileSync(SEAT_FILE, sel.dir);
+        writePrivate(SEAT_FILE, sel.dir);
       } catch {}
     return leave();
   }
@@ -3920,7 +4137,7 @@ function launchAgent(repo, agent, resume = false) {
 // (red) — so "not installed" never reads like a success.
 let flashTimer;
 function flash(msg, tone = "ok", ms = tone === "ok" ? 2000 : 3200) {
-  state.status = msg;
+  state.status = scrubText(msg); // file names and paths ride in here raw
   state.statusTone = tone;
   render();
   clearTimeout(flashTimer);
@@ -4012,6 +4229,11 @@ function hasBin(name) {
 // spaces or quotes survives the trip through `$SHELL -lc`.
 const shq = (s) => `'${s.replaceAll("'", `'\\''`)}'`;
 
+// A repo-relative path handed to $EDITOR. A filename is the repo's to pick,
+// and one that starts with `+` or `-` (`+!sh -c …`, say) would be read as an
+// editor option — vim runs `+cmd` — so it always goes out as ./path.
+const editorArg = (p) => (p.startsWith("/") || p.startsWith("./") ? p : "./" + p);
+
 // One detached launch. The error handler matters on Linux: spawning a missing
 // binary fires an async 'error' event that would otherwise crash the bar.
 function spawnDetached(bin, args, cwd) {
@@ -4022,9 +4244,29 @@ function spawnDetached(bin, args, cwd) {
   child.unref();
 }
 
+// A folder macOS reads as a bundle (Foo.app, a .prefPane, a .workflow …) is
+// a program to `open`, not a place: `open Foo.app` launches it. A plate's
+// folder is named by whoever made it, so anything bundle-shaped — by its
+// extension, or by carrying Contents/Info.plist — is revealed in Finder
+// (`open -R`) instead of opened.
+const MAC_BUNDLE_EXTS = new Set([
+  ".app", ".appex", ".action", ".bundle", ".component", ".driver", ".framework",
+  ".kext", ".mdimporter", ".mpkg", ".osax", ".pkg", ".plugin", ".prefpane",
+  ".qlgenerator", ".saver", ".service", ".systemextension", ".vst", ".vst3",
+  ".wdgt", ".workflow", ".xpc",
+]);
+function macBundleLike(dir) {
+  if (MAC_BUNDLE_EXTS.has(path.extname(dir).toLowerCase())) return true;
+  try {
+    return fsSync.statSync(path.join(dir, "Contents", "Info.plist")).isFile();
+  } catch {
+    return false;
+  }
+}
+
 // o — reveal the repo in the file manager. Returns false if there's no opener.
 function openPath(dir) {
-  if (isMac) { spawnDetached("open", [dir]); return true; }
+  if (isMac) { spawnDetached("open", macBundleLike(dir) ? ["-R", dir] : [dir]); return true; }
   // TODO(linux): verify xdg-open lands the repo in the user's file manager.
   if (hasBin("xdg-open")) { spawnDetached("xdg-open", [dir]); return true; }
   return false;
@@ -4224,8 +4466,7 @@ if (ARG_QUERY && !DEMO) {
     const pick = exact.length === 1 ? exact[0][1] : hits.length === 1 ? hits[0][1] : null;
     if (pick && fsSync.existsSync(pick.dir)) {
       try {
-        fsSync.mkdirSync(path.dirname(SEAT_FILE), { recursive: true });
-        fsSync.writeFileSync(SEAT_FILE, pick.dir);
+        writePrivate(SEAT_FILE, pick.dir);
       } catch {}
       process.stdout.write(
         `${G.lantern} ${fg(T.magenta)}seated${RESET} — ${pick.dir.replace(os.homedir(), "~")}\n`
@@ -4281,10 +4522,11 @@ export {
   charW, visW, truncW, padW,
   fuzzyScore, relTime, fmtBytes,
   changeMark, changePath, scrubRemote,
-  expandHome, shq, isPaste, printable, chopChar, scrubText,
+  expandHome, shq, editorArg, isPaste, printable, chopChar, scrubText,
   applyTheme, gradColor, langMeta, closingFacts,
   agentDefinitions, codexSessionMeta, aiTally, codexModelLabel, parseWorktrees,
   offBranch, lastSeen, standupSince,
-  marketGate, marketMove, helpColumns,
+  marketGate, marketMove, helpColumns, listWidth, sparkline, shortAge,
+  hardenedGitArgs, gitPins, GIT_EXEC_KEYS, DIFF_SAFE, SUBMODULES_SHUT, macBundleLike, readPlainFile, writePrivate,
   THEMES, T, LANGS, G,
 };

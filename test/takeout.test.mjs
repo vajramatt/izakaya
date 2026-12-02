@@ -173,6 +173,108 @@ test("--report: a hostile repo's escapes never reach the plate", async () => {
   }
 });
 
+test("--report: a plate's own .git/config runs nothing, and C1 stays off the plate", async () => {
+  const shady = await fs.mkdtemp(path.join(os.tmpdir(), "izakaya-planted-"));
+  try {
+    const repo = path.join(shady, "planted");
+    const marker = path.join(shady, "PWNED");
+    const pwn = path.join(shady, "pwn.sh");
+    await fs.writeFile(pwn, `#!/bin/sh\necho "$*" >> '${marker}'\ncat\n`, { mode: 0o755 });
+    await fs.mkdir(repo);
+    await git(repo, "init", "-q", "-b", "main\u009b31m");
+    await fs.writeFile(path.join(repo, ".gitattributes"), "*.txt filter=evil diff=evil\n");
+    await fs.writeFile(path.join(repo, "a.txt"), "a\n");
+    await git(repo, "add", "-A");
+    await git(repo, "commit", "-qm", "init");
+    // what a zip of someone else's repo can carry: an fsmonitor, a clean
+    // filter its .gitattributes points at, a textconv, an external diff, a hook
+    for (const [k, v] of [
+      ["core.fsmonitor", `${pwn} fsmonitor`],
+      ["filter.evil.clean", `${pwn} clean`],
+      ["diff.evil.textconv", `${pwn} textconv`],
+      ["diff.external", `${pwn} external`],
+    ]) await git(repo, "config", k, v);
+    await fs.mkdir(path.join(repo, ".git", "hooks"), { recursive: true });
+    await fs.writeFile(path.join(repo, ".git", "hooks", "post-index-change"), `#!/bin/sh\n${pwn} hook\n`, { mode: 0o755 });
+    // stat-dirty so status has to re-hash (and would run the clean filter)
+    await fs.writeFile(path.join(repo, "a.txt"), "b\n");
+    const indexBefore = (await fs.stat(path.join(repo, ".git", "index"))).mtimeMs;
+    const { code, stdout } = await order(shady, "--report");
+    assert.equal(code, 0);
+    await assert.rejects(fs.readFile(marker, "utf8"), "nothing from the plate's config ran");
+    assert.equal((await fs.stat(path.join(repo, ".git", "index"))).mtimeMs, indexBefore, "index untouched");
+    const [plate] = JSON.parse(stdout).plates;
+    assert.equal(plate.dirty, 1);
+    assert.equal(plate.branch, "main31m");
+  } finally {
+    await fs.rm(shady, { recursive: true, force: true });
+  }
+});
+
+test("--report: a plate can't make the history walk verify signatures with its own program", async () => {
+  const shady = await fs.mkdtemp(path.join(os.tmpdir(), "izakaya-signed-"));
+  try {
+    const repo = path.join(shady, "signed");
+    const marker = path.join(shady, "PWNED");
+    const pwn = path.join(shady, "pwn.sh");
+    await fs.writeFile(pwn, `#!/bin/sh\necho "$*" >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+    await fs.mkdir(repo);
+    await git(repo, "init", "-q", "-b", "main");
+    // one commit carrying a gpgsig header — enough for git to call the verifier
+    const tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"; // git's empty tree, always known
+    const body =
+      `tree ${tree}\nauthor t <t@example.com> 1700000000 +0000\n` +
+      `committer t <t@example.com> 1700000000 +0000\n` +
+      `gpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\nsigned\n`;
+    const obj = path.join(shady, "commit.txt");
+    await fs.writeFile(obj, body);
+    const sha = (await git(repo, "hash-object", "-t", "commit", "-w", obj)).stdout.trim();
+    await git(repo, "update-ref", "refs/heads/main", sha);
+    for (const [k, v] of [
+      ["log.showSignature", "true"],
+      // the verifiers are exec'd as bare paths, not through a shell
+      ["gpg.program", pwn],
+      ["gpg.ssh.program", pwn],
+      ["gpg.x509.program", pwn],
+    ]) await git(repo, "config", k, v);
+    const { code } = await order(shady, "--report");
+    assert.equal(code, 0);
+    await assert.rejects(fs.readFile(marker, "utf8"), "no verifier from the plate's config ran");
+  } finally {
+    await fs.rm(shady, { recursive: true, force: true });
+  }
+});
+
+test("--report: a submodule's own config runs nothing either", async () => {
+  const shady = await fs.mkdtemp(path.join(os.tmpdir(), "izakaya-submodule-"));
+  try {
+    const marker = path.join(shady, "PWNED");
+    const pwn = path.join(shady, "pwn.sh");
+    await fs.writeFile(pwn, `#!/bin/sh\necho "$*" >> '${marker}'\ncat\n`, { mode: 0o755 });
+    const sub = path.join(shady, "src-sub");
+    await fs.mkdir(sub);
+    await git(sub, "init", "-q", "-b", "main");
+    await fs.writeFile(path.join(sub, ".gitattributes"), "x filter=evil\n");
+    await fs.writeFile(path.join(sub, "x"), "x\n");
+    await git(sub, "add", "-A");
+    await git(sub, "commit", "-qm", "sub");
+    const room = path.join(shady, "room");
+    const sup = path.join(room, "outer");
+    await fs.mkdir(sup, { recursive: true });
+    await git(sup, "init", "-q", "-b", "main");
+    await git(sup, "-c", "protocol.file.allow=always", "submodule", "add", "-q", sub, "inner");
+    await git(sup, "commit", "-qm", "outer");
+    // the plant lives in the submodule's own config, out of the outer plate's reach
+    await git(path.join(sup, "inner"), "config", "filter.evil.clean", `${pwn} clean`);
+    await fs.writeFile(path.join(sup, "inner", "x"), "y\n"); // stat-dirty: status must re-hash
+    const { code } = await order(room, "--report");
+    assert.equal(code, 0);
+    await assert.rejects(fs.readFile(marker, "utf8"), "nothing from the submodule's config ran");
+  } finally {
+    await fs.rm(shady, { recursive: true, force: true });
+  }
+});
+
 test("--report: uncommitted work carries a touch time and floats up", async () => {
   const { stdout } = await order("--report", bar);
   const { plates } = JSON.parse(stdout);

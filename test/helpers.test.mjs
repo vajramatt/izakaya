@@ -20,7 +20,7 @@ import {
   expandHome, shq, isPaste, printable, chopChar, scrubText,
   applyTheme, langMeta,
   agentDefinitions, codexSessionMeta, aiTally, codexModelLabel, parseWorktrees,
-  offBranch, lastSeen, standupSince,
+  offBranch, lastSeen, standupSince, listWidth, sparkline, shortAge,
   THEMES, T, LANGS,
 } from "../bin/izakaya.js";
 
@@ -317,4 +317,42 @@ test("aiTally: Codex signs with its model in parentheses", () => {
   );
   assert.equal(codexModelLabel("gpt-5-codex"), "GPT-5 Codex");
   assert.equal(codexModelLabel("o4-mini"), "o4-mini");
+});
+
+// ── the wide menu ───────────────────────────────────────────────────────────
+
+test("listWidth: a narrow window keeps the compact strip, a wide one gets half", () => {
+  assert.equal(listWidth(80), 27);   // a third, floored at 26
+  assert.equal(listWidth(128), 38);  // compact cap — the board still needs the room
+  assert.equal(listWidth(129), 38);  // half would leave the board under 70
+  assert.equal(listWidth(130), 60);  // first wide width: 60 menu, 70 board
+  assert.equal(listWidth(150), 75);  // half the room
+  assert.equal(listWidth(176), 84);  // capped — past this it's only air
+  assert.equal(listWidth(260), 84);
+  for (let W = 40; W <= 300; W++) {
+    const w = listWidth(W);
+    assert.ok(w >= 26 && w <= 84, `W=${W}`);
+    if (w >= 60) assert.ok(W - w >= 70, `board keeps 70 at W=${W}`);
+  }
+});
+
+test("sparkline: one block a week, quiet weeks a faint floor, top caps the height", () => {
+  const strip = (s) => s.replace(/\x1b\[[0-9;]*m/g, "");
+  const weeks = [0, 0, 1, 2, 4, 8, 0, 0, 0, 0, 0, 16];
+  assert.equal(visW(sparkline(weeks)), 12);
+  assert.equal(strip(sparkline(weeks)).at(-1), "█");
+  assert.equal(strip(sparkline(weeks, 6)).at(-1), "▆");
+  assert.equal(strip(sparkline(weeks)).at(0), "▁");
+  assert.ok(![...strip(sparkline(weeks, 6))].some((c) => c === "▇" || c === "█"));
+  assert.equal(strip(sparkline(new Array(12).fill(0))), "▁".repeat(12));
+});
+
+test("shortAge: the wide menu's ages are bare units", () => {
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(shortAge(now), "now");
+  assert.equal(shortAge(now - 5 * 60), "5m");
+  assert.equal(shortAge(now - 15 * 86400), "15d");
+  assert.equal(shortAge(now - 95 * 86400), "3mo");
+  assert.equal(shortAge(now - 800 * 86400), "2y");
+  for (const s of ["now", "59m", "23h", "29d", "11mo", "9y"]) assert.ok(s.length <= 4);
 });

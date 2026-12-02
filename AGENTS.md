@@ -2,7 +2,22 @@
 
 居酒屋: a zero-dependency Node TUI that scans the repos in your code
 directory (asked on first visit, default `~/code`) and presents them as the
-menu at a small Tokyo bar.
+menu at a small Tokyo bar. Public repo; the marketing site is the private
+`~/code/izakaya-site`.
+
+## Before you start
+
+`git fetch && git status -sb`. If behind and clean, `git pull --ff-only`; if
+diverged or dirty, ask the user. Work often happens on feature branches.
+
+## Commands
+
+```sh
+node bin/izakaya.js [ROOT]          # run the bar (or `npm link` -> izakaya)
+node bin/izakaya.js --report        # headless; also --closing-time, --standup, --pull
+npm test                            # node --test over test/
+./scripts/demo.sh && vhs docs/demo.tape   # re-record the demo
+```
 
 ## Rules of engagement
 
@@ -34,10 +49,12 @@ menu at a small Tokyo bar.
   rebase / cherry-pick / revert / bisect, or has an agent cooking in it;
   after the fetch, fast-forward only when it is behind, not ahead, and has
   no unsettled tracked files. Never a merge commit, rebase, stash, reset,
-  force, or prune; never another branch; never submodules. Hooks are off
-  (`core.hooksPath` → the null device), nothing may prompt (detached child,
-  `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode` unless the user configured their
-  own ssh command), and each git call has a 30s timeout. Changing that
+  force, or prune; never another branch; never submodules; never the
+  `ext::` transport. Hooks are off (`core.hooksPath` → the null device),
+  nothing may prompt (detached child, `GIT_TERMINAL_PROMPT=0`, ssh
+  `BatchMode` unless the user configured their own ssh command — in their
+  system/global config or env, never the plate's), and each git call has a
+  30s timeout. Changing that
   recipe is changing the house rules — update this paragraph with it. Beyond
   the market run, the only side effects allowed are launches: `o` (file
   manager), `t` (terminal window at the repo), `e` (editor), `a` (agent
@@ -96,9 +113,24 @@ menu at a small Tokyo bar.
   market run, it writes to repos by design, and it lives in its own block.
 - Width math is ANSI-aware and CJK-aware (`visW`/`truncW`/`padW`) — any new
   rendering must go through those helpers or alignment breaks.
+- **A repo's config is untrusted too.** Every git call — scan, peek, market —
+  goes out through `hardenedGitArgs`: `--no-optional-locks`, fsmonitor off,
+  hooks to the null device, signature checks off (`log.showSignature`,
+  `merge.verifySignatures`), plus `repoPins`, which resets any program-naming
+  key (`GIT_EXEC_KEYS`: filter drivers, credential helpers, askpass, gitProxy,
+  sshCommand, alternateRefsCommand, uploadpack, the gpg verifier programs)
+  the plate's own local/worktree config sets back to the user's values.
+  Status and diffs never step into submodules (`SUBMODULES_SHUT`,
+  `--ignore-submodules=dirty` — a submodule's own config is out of
+  `repoPins`' reach); diffs carry `DIFF_SAFE` (`--no-ext-diff
+  --no-textconv` plus that). A new key that names a program goes into
+  `GIT_EXEC_KEYS` with a test. Files read out of a plate go through
+  `readPlainFile` (no symlinks, no FIFOs, capped).
 - **A repo's words are untrusted.** Anything read out of a scanned repo —
-  commit subjects, authors, README lines, folder names, worktree paths — goes
-  through `scrubText` at scan time, before it's cached or painted. A raw ESC
+  commit subjects, authors, README lines, folder names, worktree paths,
+  branch names — goes through `scrubText` (C0, DEL, and C1) at scan time,
+  before it's cached or painted. Change paths stay raw (git needs the real
+  bytes) and are scrubbed where they're painted. A raw ESC
   in a commit message is a command to the user's terminal.
 - Frames go out through `paint()`, one write wrapped in synchronized output
   (DEC 2026) so a repaint never tears.
